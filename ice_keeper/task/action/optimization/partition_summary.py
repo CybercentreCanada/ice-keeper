@@ -1,9 +1,10 @@
 import logging
 
 from ice_keeper.output import rows_log_debug
+from ice_keeper.spec.partition_diagnosis_result import PartitionDiagnosisResult
 from ice_keeper.spec.widening_rule import WideningRule
 from ice_keeper.stm import STL
-from ice_keeper.table import MaintenanceScheduleEntry, PartitionHealth
+from ice_keeper.table import MaintenanceScheduleEntry, PartitionHealth, RewrittenPartitions
 
 from .datafile_summary import DataFilesSummary
 
@@ -27,19 +28,47 @@ class PartitionSummary:
         view_name_base = f"{self.mnt_props.catalog}_{self.mnt_props.schema}_{self.mnt_props.table_name}"
         self.summary_before_view_name = f"BEFORE_DIAGNOSIS_FOR_{view_name_base}"
         self.summary_after_view_name = f"AFTER_DIAGNOSIS_FOR_{view_name_base}"
+        self.rewritten_view_name = f"REWRITTEN_FOR_{view_name_base}"
+        self._has_after_views = False
 
         # Create and cache the initial partition summary
         self._create_and_cache(self.summary_before_view_name)
 
-    def save_diff(self, partition_health: PartitionHealth, *, did_some_optimizations: bool) -> None:
+    def save_diff(
+        self, partition_health: PartitionHealth, *, any_rewrite_started: bool, completed_groups: list[PartitionDiagnosisResult]
+    ) -> None:
         """Store the results of the optimization to the partition health table.
 
-        If optimizations were performed, computes and caches the summary after updates.
+        Args:
+            partition_health: The partition health table to write to.
+            any_rewrite_started: Whether any rewrite was started for this spec. Nothing is recorded otherwise.
+            completed_groups: The rewrite groups whose rewrite completed with no failed files. Only
+                their partitions get a rewrite outcome; see ``PartitionHealth``.
         """
-        if did_some_optimizations:
-            # Cache a new summary after optimization to ensure results are reusable
-            self._create_and_cache(self.summary_after_view_name)
-            partition_health.write(self.summary_before_view_name, self.summary_after_view_name, self.mnt_props)
+        if not any_rewrite_started:
+            return
+        # Cache a new summary after optimization to ensure results are reusable
+        self._has_after_views = True
+        self._create_and_cache(self.summary_after_view_name, baseline_view_name=self.summary_before_view_name)
+        rewritten = self._create_rewritten_view(completed_groups)
+        partition_health.write(self.summary_before_view_name, self.summary_after_view_name, self.mnt_props, rewritten)
+
+    def _create_rewritten_view(self, completed_groups: list[PartitionDiagnosisResult]) -> RewrittenPartitions:
+        """Create a view with one row per partition filter whose rewrite completed."""
+        if not completed_groups:
+            return RewrittenPartitions.no_partitions()
+        partition_filters = [partition_filter for group in completed_groups for partition_filter in group.partition_filters]
+        if not partition_filters:
+            # Unpartitioned table: the rewrite covered the whole table.
+            return RewrittenPartitions.entire_table()
+        # All groups of a spec are diagnosed at the same depth, so they share the same columns.
+        columns = list(partition_filters[0].keys())
+        schema = STL.sql(
+            f"select {', '.join(columns)} from {self.summary_before_view_name} limit 0", "Get partition column types"
+        ).schema
+        rows = [tuple(partition_filter[column] for column in columns) for partition_filter in partition_filters]
+        STL.get().createDataFrame(rows, schema).distinct().createOrReplaceTempView(self.rewritten_view_name)
+        return RewrittenPartitions.in_view(self.rewritten_view_name, columns)
 
     def show(self, max_rows: int = 10000) -> None:
         """Displays partition summary rows for debugging.
@@ -55,19 +84,16 @@ class PartitionSummary:
         rows = STL.sql(f"select * from {self.summary_before_view_name}", "Retrieve rows from partition summary").take(max_rows)
         rows_log_debug(rows, f"Partition Summary of {self.mnt_props.full_name} for {qualifier} optimized table")
 
-    def uncache_views(self, *, did_some_optimizations: bool) -> None:
-        """Uncache the summary views.
-
-        Args:
-            did_some_optimizations (bool): Indicates whether optimization was performed.
-        """
-        if did_some_optimizations:
+    def uncache_views(self) -> None:
+        """Uncache the summary views, including the ones created by ``save_diff``."""
+        if self._has_after_views:
             self._uncache_view(self.summary_after_view_name)
+            STL.get().catalog.dropTempView(self.rewritten_view_name)
         self._uncache_view(self.summary_before_view_name)
 
-    def _create_and_cache(self, view_name: str) -> None:
-        """Creates and caches a temporary summary view."""
-        sql = self.datafiles_summary.create_summary_stmt()
+    def _create_and_cache(self, view_name: str, baseline_view_name: str | None = None) -> None:
+        """Creates and caches a temporary summary view, optionally counting files that existed in a baseline view."""
+        sql = self.datafiles_summary.create_summary_stmt(baseline_view_name)
         df = STL.sql_and_log(sql, "Create temporary view")
         df.createOrReplaceTempView(view_name)
         STL.sql(f"cache table {view_name}", f"Caching table: {view_name}")

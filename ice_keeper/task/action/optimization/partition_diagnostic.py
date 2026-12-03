@@ -10,6 +10,35 @@ from .partition_summary import PartitionSummary, rows_log_debug
 
 logger = logging.getLogger("ice-keeper")
 
+# Order in which rewrite groups are run, so that a time quota cuts off the least valuable work.
+# Ordering by age and size alone starved small sub-partitions full of tiny files.
+PRIORITY_ORDER_STMT = "rewrite_priority desc, rewrite_size asc, partition_age asc"
+
+
+def make_files_fixed_per_gib_stmt(benefit_expr: str, size_expr: str) -> str:
+    """SQL expression: files fixed per GiB rewritten, the measure groups are ranked by.
+
+    Rewrite time grows with the bytes rewritten. The + 1 GiB stands for the fixed cost of each
+    rewrite call, so tiny groups don't jump ahead on size alone.
+    """
+    return f"{benefit_expr} / ({size_expr} / 1073741824.0 + 1)"
+
+
+def make_rewrite_priority_stmt(benefit_expr: str, size_expr: str) -> str:
+    """SQL aggregate ranking a rewrite group by files fixed per GiB rewritten."""
+    return make_files_fixed_per_gib_stmt(f"sum({benefit_expr})", f"sum({size_expr})")
+
+
+def make_priority_tier_stmt(benefit_expr: str, size_expr: str) -> str:
+    """SQL expression bucketing one partition by files fixed per GiB, within a factor of 4.
+
+    Dynamic grouping only packs partitions of the same tier together, so a partition full of
+    small files isn't averaged down by nearly healthy partitions in the same rewrite group.
+    Each extra tier can add a rewrite call, so tiers are kept coarse: a factor of 4 splits the
+    usual range of priorities into a handful of tiers.
+    """
+    return f"cast(floor(log2({make_files_fixed_per_gib_stmt(benefit_expr, size_expr)} + 1) / 2) as int)"
+
 
 class PartitionDiagnosis:
     """Diagnoses the health of partitions and identifies those that need optimization.
@@ -42,8 +71,8 @@ class PartitionDiagnosis:
 
         Instead of producing one result row per partition (as fixed-depth does),
         this method packs multiple partitions into size-bounded groups. It computes
-        a running cumulative size over partitions (ordered by age, then descending
-        size) and assigns a group label each time the cumulative total crosses the
+        a running cumulative size over partitions of the same age, target file size and
+        priority tier (largest first) and assigns a group label each time the cumulative total crosses the
         ``optimization_grouping_size_bytes`` threshold. Each group becomes a single
         rewrite_data_files call whose WHERE clause OR's together all the partitions
         in that group.
@@ -53,7 +82,7 @@ class PartitionDiagnosis:
            view at ``diagnostic_depth``.
         2. **running_partition_size** Filters to partitions needing optimization
            (binpack or sort) and computes a running cumulative size within each
-           (partition_age, target_file_size) window.
+           (partition_age, target_file_size, priority_tier) window.
         3. **labeled_partition_groupings** Assigns a bucket label by dividing the
            cumulative size by the grouping threshold.
         4. **final** Aggregates partition column values into a
@@ -78,8 +107,10 @@ class PartitionDiagnosis:
                         {{ list_of_all_partition_alias_stmt }},
                         target_file_size,
                         sum_file_size as subpartition_size,
+                        {{ rewrite_benefit_expr }} as rewrite_benefit,
+                        {{ priority_tier_expr }} as priority_tier,
                         should_optimize,
-                        has_new_data
+                        needs_evaluation
                     from
                         {{ summary_before_view_name }}
                 ),
@@ -93,9 +124,11 @@ class PartitionDiagnosis:
                         {{ list_of_all_partition_alias_stmt }},
                         target_file_size,
                         subpartition_size,
+                        rewrite_benefit,
+                        priority_tier,
                         sum(subpartition_size) over (
-                            partition by partition_age, target_file_size
-                            order by partition_age asc, target_file_size desc, subpartition_size desc
+                            partition by partition_age, target_file_size, priority_tier
+                            order by subpartition_size desc
                             rows between unbounded preceding and current row
                         ) as running_subpartition_size
                     from
@@ -103,11 +136,12 @@ class PartitionDiagnosis:
                     where
                         should_optimize = true
                         {% if not has_widening_rule %}
-                        and has_new_data = true
+                        and needs_evaluation = true
                         {% endif %}
                 ),
                 /*
-                Computes a cumulative sum of subpartition_size ordered by partition_age (same-age rows stay together), with larger partitions first as tiebreaker
+                Computes a cumulative sum of subpartition_size within each (partition_age, target_file_size, priority_tier), larger partitions first
+                Packing only partitions of the same priority tier keeps each group's priority close to that of its partitions
                 running_subpartition_size - subpartition_size gives the total before the current row
                 floor(... / optimization_grouping_size_threshold) increments the id each time the preceding rows have filled a 16GB bucket
                 */
@@ -119,9 +153,12 @@ class PartitionDiagnosis:
                         {% endif %}
                         {{ list_of_all_partition_alias_stmt }},
                         target_file_size,
-                        format_string('partition_age:%d target_file_size:%d optimization_group:%d',
+                        subpartition_size,
+                        rewrite_benefit,
+                        format_string('partition_age:%d target_file_size:%d priority_tier:%d optimization_group:%d',
                             partition_age,
                             target_file_size,
+                            priority_tier,
                             floor((running_subpartition_size - subpartition_size) / {{ optimization_grouping_size_threshold }})
                         ) as dynamic_optimization_grouping_label
                     from
@@ -134,7 +171,10 @@ class PartitionDiagnosis:
                         partition_time,
                         {% endif %}
                         target_file_size,
-                        dynamic_optimization_grouping_label
+                        dynamic_optimization_grouping_label,
+                        sum(rewrite_benefit) as rewrite_benefit,
+                        sum(subpartition_size) as rewrite_size,
+                        {{ rewrite_priority_expr }} as rewrite_priority
                         {% if is_partitioned %}
                             , array_sort(array_distinct(collect_list(struct({{ list_of_all_partition_alias_stmt }})))) as partition_filters
                         {% endif %}
@@ -148,7 +188,7 @@ class PartitionDiagnosis:
                         target_file_size,
                         dynamic_optimization_grouping_label
                     order by
-                        partition_age asc,
+                        {{ priority_order_stmt }},
                         target_file_size desc,
                         dynamic_optimization_grouping_label
                 )
@@ -164,6 +204,8 @@ class PartitionDiagnosis:
             full_name=self.mnt_props.full_name,
             optimization_grouping_size_threshold=self.mnt_props.optimization_grouping_size_bytes,
             has_widening_rule=self.has_widening_rule,
+            # The final step sums the per-partition benefit computed in the first step.
+            **self._ranking_template_args(benefit_at_grouping="rewrite_benefit", size_at_grouping="subpartition_size"),
         )
 
         rows = STL.sql_and_log(sql, "Find partitions to optimize using dynamic grouping").collect()
@@ -203,7 +245,10 @@ class PartitionDiagnosis:
                     {% if is_time_partitioned %}
                     partition_time,
                     {% endif %}
-                    target_file_size
+                    target_file_size,
+                    sum({{ rewrite_benefit_expr }}) as rewrite_benefit,
+                    sum(sum_file_size) as rewrite_size,
+                    {{ rewrite_priority_expr }} as rewrite_priority
                     {% if is_partitioned %}
                     , array_sort(array_distinct(collect_list(struct({{ depth_grouping_stmt }})))) as partition_filters
                     {% endif %}
@@ -212,7 +257,7 @@ class PartitionDiagnosis:
                 where
                     should_optimize = true
                     {% if not has_widening_rule %}
-                    and has_new_data = true
+                    and needs_evaluation = true
                     {% endif %}
                 group by
                     partition_age,
@@ -224,7 +269,7 @@ class PartitionDiagnosis:
                     , {{ depth_grouping_stmt }}
                     {% endif %}
                 order by
-                    partition_age asc
+                    {{ priority_order_stmt }}
                 """)
         # Render the SQL query with all required variables
         sql = sql_template.render(
@@ -235,12 +280,42 @@ class PartitionDiagnosis:
             summary_before_view_name=summary.summary_before_view_name,
             full_name=self.mnt_props.full_name,
             has_widening_rule=self.has_widening_rule,
+            **self._ranking_template_args(
+                benefit_at_grouping=self._make_rewrite_benefit_stmt(), size_at_grouping="sum_file_size"
+            ),
         )
 
         # Log the SQL query for debugging
         rows = STL.sql_and_log(sql, "Find partitions to optimize").collect()
         rows_log_debug(rows, f"Partitions to optimize in {self.mnt_props.full_name}")
         return [PartitionDiagnosisResult.from_row(row) for row in rows]
+
+    def _ranking_template_args(self, *, benefit_at_grouping: str, size_at_grouping: str) -> dict[str, str]:
+        """Template arguments that rank partitions and rewrite groups, shared by the dynamic and fixed-depth queries.
+
+        Args:
+            benefit_at_grouping: Column or expression giving one partition's benefit in the query step
+                that aggregates partitions into rewrite groups.
+            size_at_grouping: Column giving one partition's size in bytes in that same step.
+        """
+        benefit_expr = self._make_rewrite_benefit_stmt()
+        return {
+            "rewrite_benefit_expr": benefit_expr,
+            "priority_tier_expr": make_priority_tier_stmt(benefit_expr, "sum_file_size"),
+            "rewrite_priority_expr": make_rewrite_priority_stmt(benefit_at_grouping, size_at_grouping),
+            "priority_order_stmt": PRIORITY_ORDER_STMT,
+        }
+
+    def _make_rewrite_benefit_stmt(self) -> str:
+        """SQL expression over a summary row: how many files a rewrite of that partition fixes.
+
+        Counts files outside the target size range, delete files and files to widen. When a sorted
+        partition needs sorting, every file is rewritten, so all its files count.
+        """
+        files_to_rewrite = "num_files_targetted_for_rewrite"
+        if self.mnt_props.optimization_spec.is_sorted():
+            files_to_rewrite = "case when corr < corr_threshold then n_files else num_files_targetted_for_rewrite end"
+        return f"({files_to_rewrite}) + n_delete_files + num_files_to_widen"
 
     def find_partitions_to_optimize(self, summary: PartitionSummary) -> list[PartitionDiagnosisResult]:
         """Find partitions that need optimization based on the summary metrics.

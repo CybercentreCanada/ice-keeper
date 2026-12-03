@@ -6,11 +6,10 @@ from pyspark.sql.functions import pandas_udf
 from pyspark.sql.types import BinaryType
 from typing_extensions import override
 
-from ice_keeper import IceKeeperTblProperty
-from ice_keeper.config import Config
+from ice_keeper import IceKeeperTblProperty, make_null_safe_match_stmt
 from ice_keeper.spec import PartitionSpecification, WideningRule
 from ice_keeper.stm import STL
-from ice_keeper.table import MaintenanceScheduleEntry
+from ice_keeper.table import EVALUATE_EVERY_PARTITION, MaintenanceScheduleEntry, PartitionHealth
 from ice_keeper.zorder_udf import zorder2Tuple
 
 from .datafiles_bounds import Bounds, BoundsBinpack, BoundsSort, BoundsZorderSort
@@ -553,7 +552,7 @@ class DataFilesSummary:
         else 1024L * 1048576 end
         """
 
-    def create_summary_stmt(self) -> str:
+    def create_summary_stmt(self, baseline_view_name: str | None = None) -> str:
         """Generate an SQL query for creating a partition diagnostics summary.
 
         This method generates a complex SQL query to analyze the health and optimization
@@ -568,6 +567,12 @@ class DataFilesSummary:
 
         To be more lenient, ice-keeper uses a ``0.50x`` to ``2x`` range. Any file
         outside this range is counted toward ``num_files_targetted_for_rewrite``.
+
+        Args:
+            baseline_view_name: A summary taken earlier (before a rewrite). When given, the
+                ``n_files_from_baseline`` column counts each partition's data files that already
+                existed in that summary, by file sequence number, so files added since then don't
+                count. Otherwise it is null.
 
         Returns:
             str: The generated SQL query for analyzing partition health and optimization readiness.
@@ -735,6 +740,18 @@ class DataFilesSummary:
                 from
                     file_stats_per_partition
             ),
+            {% if baseline_view_name %}
+            -- Each partition's newest file sequence number in the baseline summary.
+            target_file_size_per_partition_with_baseline as (
+                select
+                    t.*,
+                    baseline.max_file_sequence_number as baseline_max_file_sequence_number
+                from
+                    target_file_size_per_partition t
+                    left join {{ baseline_view_name }} baseline
+                    on ({{ baseline_join_stmt }})
+            ),
+            {% endif %}
             agg_data_files as (
                 select -- Aggregate the metrics per partition.
                     {{ grouping_stmt }},
@@ -776,9 +793,19 @@ class DataFilesSummary:
 
                     sum(case when content > 0 then record_count else 0 end) as n_delete_records,
 
-                    max(file_sequence_number) as max_file_sequence_number
+                    max(file_sequence_number) as max_file_sequence_number,
+
+                    {% if baseline_view_name %}
+                    count_if(content = 0 and file_sequence_number <= baseline_max_file_sequence_number) as n_files_from_baseline
+                    {% else %}
+                    cast(null as bigint) as n_files_from_baseline
+                    {% endif %}
                 from
+                    {% if baseline_view_name %}
+                    target_file_size_per_partition_with_baseline
+                    {% else %}
                     target_file_size_per_partition
+                    {% endif %}
                 group by
                     {{ grouping_stmt }}
             ),
@@ -793,6 +820,7 @@ class DataFilesSummary:
                     n_records,
                     target_file_size,
                     max_file_sequence_number,
+                    n_files_from_baseline,
                     avg_file_size,
                     min_file_size,
                     max_file_size,
@@ -840,28 +868,11 @@ class DataFilesSummary:
             {% if not has_widening_rule %}
             , final as (
                 select agg.*,
-                       agg.max_file_sequence_number,
-                       ph.last_optimized_max_seq,
-                       case
-                           when ph.last_optimized_max_seq is null then true
-                           when agg.max_file_sequence_number != ph.last_optimized_max_seq then true
-                           else false
-                       end as has_new_data
+                       -- Whether the partition is worth evaluating again; see PartitionHealth.
+                       -- should_optimize still decides whether it is actually rewritten.
+                       {{ needs_evaluation_expr }} as needs_evaluation
                 from aggregated_should_optimize agg
-                left join (
-                    select
-                        partition_desc,
-                        max(after.max_file_sequence_number) as last_optimized_max_seq
-                    from {{ partition_health_table }}
-                    where
-                        catalog = '{{ ph_catalog }}'
-                        and schema = '{{ ph_schema }}'
-                        and table_name = '{{ ph_table_name }}'
-                        and optimized = true
-                        and start_time > now() - interval '30' days
-                    group by partition_desc
-                ) ph
-                on agg.partition_desc = ph.partition_desc
+                {{ needs_evaluation_join }}
             )
             {% else %}
             , final as (select * from aggregated_should_optimize)
@@ -873,6 +884,14 @@ class DataFilesSummary:
         partition_filter_stmt = self.make_partition_filter_stmt()
         base_column_name_stmt = self.spec.get_base_partition().partition_field_alias if self.spec.is_partitioned else ""
         partition_time_alias_stmt = self.spec.make_partition_time_alias_stmt()
+        # Only rendered without a widening rule, which skips the gate.
+        needs_evaluation = EVALUATE_EVERY_PARTITION
+        if not self.has_widening_rule:
+            needs_evaluation = PartitionHealth.make_needs_evaluation_stmt(
+                self.mnt_props,
+                "agg.max_file_sequence_number",
+                retry_partial_rewrites=self.mnt_props.optimization_spec.is_binpack(),
+            )
 
         # Render the SQL query with all required variables
         return sql_template.render(
@@ -896,8 +915,8 @@ class DataFilesSummary:
             format_target_file_size=self._format_bytes_stmt("target_file_size"),
             is_binpack=self.mnt_props.optimization_spec.is_binpack(),
             has_widening_rule=self.has_widening_rule,
-            ph_catalog=self.mnt_props.catalog,
-            ph_schema=self.mnt_props.schema,
-            ph_table_name=self.mnt_props.table_name,
-            partition_health_table=Config.instance().partition_health_table_name,
+            needs_evaluation_join=needs_evaluation.join,
+            needs_evaluation_expr=needs_evaluation.expression,
+            baseline_view_name=baseline_view_name,
+            baseline_join_stmt=make_null_safe_match_stmt("t", "baseline", self.spec.grouping_columns()),
         )

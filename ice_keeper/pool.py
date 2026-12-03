@@ -35,7 +35,12 @@ class BoundedThreadPoolExecutor:
         which allows new tasks to be submitted. This enforces a bounded thread pool behavior.
         """
         self.semaphore.acquire()  # Wait if queue is full
-        return self.executor.submit(self._wrapper, fn, *args, **kwargs)
+        try:
+            return self.executor.submit(self._wrapper, fn, *args, **kwargs)
+        except BaseException:
+            # Not queued (e.g. the executor was shut down), so _wrapper will never release the slot.
+            self.semaphore.release()
+            raise
 
     def _wrapper(self, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
         """Execute function and release semaphore after completion."""
@@ -86,14 +91,14 @@ class TaskExecutor(SubTaskExecutor):
         self.subtask_executor.shutdown(wait=wait)
         self.journal.flush().stop()
 
-    def submit_subtasks_and_wait(self, sub_tasks: list[Task]) -> None:
-        """Submit sub-tasks and wait for completion."""
-        futures = [self._submit_subtask(task) for task in sub_tasks]
-        wait(futures)  # Wait for all submitted tasks
+    @property
+    def max_concurrent_subtasks(self) -> int:
+        """Number of sub-tasks that can run at the same time, shared by all running tasks."""
+        return self.max_subtask_workers
 
-    def _submit_subtask(self, task: Task) -> Future[None]:
-        """Submit a sub-task to the subtask executor."""
-        return self.subtask_executor.submit(self._execute_task, task, update_counters=False)
+    def submit_subtask(self, sub_task: Task) -> Future[None]:
+        """Submit a sub-task to the subtask executor. Blocks while the shared sub-task pool is full."""
+        return self.subtask_executor.submit(self._execute_task, sub_task, update_counters=False)
 
     def submit_tasks_and_wait(self, tasks: list[Task]) -> None:
         """Submit tasks and wait for all tasks to complete."""

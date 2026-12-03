@@ -2,6 +2,7 @@ import logging
 import random
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from concurrent.futures import Future
 
 from pyspark.sql import Row, SparkSession
 
@@ -100,14 +101,20 @@ class SubTaskExecutor(ABC):
             task (Task): The task to execute.
         """
 
+    @property
     @abstractmethod
-    def submit_subtasks_and_wait(self, sub_tasks: list[Task]) -> None:
-        """Submit a list of subtasks for execution and wait for their completion.
+    def max_concurrent_subtasks(self) -> int:
+        """Number of sub-tasks that can run at the same time, shared by all running tasks."""
 
-        Used by the OptimizationTask to scheculd partition optimizations.
+    @abstractmethod
+    def submit_subtask(self, sub_task: Task) -> Future[None]:
+        """Submit a sub-task for execution without waiting for it.
+
+        Used by the OptimizationTask to schedule partition rewrites. The future completes when the
+        sub-task has finished; sub-task failures are handled by the executor, not raised by the future.
 
         Args:
-            sub_tasks (list[Task]): List of tasks to be executed.
+            sub_task (Task): The task to execute.
         """
 
 

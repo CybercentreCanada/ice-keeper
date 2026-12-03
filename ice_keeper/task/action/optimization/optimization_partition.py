@@ -38,6 +38,9 @@ class SubOptimizationStrategy(ActionStrategy):
         self.spec = self.mnt_props.partition_specs[self.spec_id]
         self.optimization_spec = self.mnt_props.optimization_spec
         self.widening_rule = widening_rule
+        # True once rewrite_data_files has returned with no failed files. Read by the parent task after
+        # the rewrite to record which partitions really were rewritten (see PartitionHealth.write).
+        self.succeeded = False
 
     @override
     @classmethod
@@ -104,8 +107,10 @@ class SubOptimizationStrategy(ActionStrategy):
         df = STL.sql_and_log(sql_stm, description=description)
 
         # Procedure returns a 1-row summary of the procedure call results
-        result_row = df.take(1)[0]
-        return result_row.asDict()
+        result = df.take(1)[0].asDict()
+        # With partial progress, file groups can fail without the procedure failing.
+        self.succeeded = not result.get("failed_data_files_count")
+        return result
 
     def _rewrite_data_files_statement(self) -> str:
         """Constructs the SQL statement for the `rewrite_data_files` procedure.

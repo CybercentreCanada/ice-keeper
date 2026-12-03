@@ -428,16 +428,36 @@ L'évaluation de la santé dépend de la stratégie :
 ### Regroupement des partitions
 
 La propriété `ice-keeper.optimize-partition-depth` (défaut : `-1`, regroupement dynamique) contrôle comment les partitions sont regroupées pour les appels d'optimisation :
-- **Regroupement dynamique** (`-1`) : regroupe automatiquement les sous-partitions en groupes allant jusqu'à `ice-keeper.optimization-grouping-size-bytes` (défaut : 16 Go) par appel `rewrite_data_files`.
+- **Regroupement dynamique** (`-1`) : regroupe automatiquement les sous-partitions en groupes allant jusqu'à `ice-keeper.optimization-grouping-size-bytes` (défaut : 16 Go) par appel `rewrite_data_files`. Seules les sous-partitions de même âge, de même taille de fichier cible et de même niveau de priorité (fichiers corrigés par Gio, à un facteur 4 près) sont regroupées.
 - **Profondeur fixe** (ex. `1`, `2`) : regroupe les partitions par les N premiers niveaux de partition.
 
 ### Budget de temps
 
 La propriété `ice-keeper.optimization-quota-hours` (défaut : 6) définit un budget de temps par table. Si l'optimisation dépasse cette durée, ice-keeper s'arrête et continue avec la table suivante.
 
+Au sein d'une table :
+- **Les groupes les plus utiles d'abord.** Les groupes de partitions sont réécrits par ordre de fichiers corrigés par Gio réécrit. Les fichiers corrigés sont les fichiers hors de la plage de taille cible, plus les fichiers de suppression et les fichiers à élargir ; pour une table triée dont la partition doit être triée, tous les fichiers de la partition. Chaque groupe est compté avec 1 Gio de plus pour le coût fixe d'un appel de réécriture. Quand le budget est épuisé, le travail restant est le moins utile, plutôt que toujours les sous-partitions les plus anciennes ou les plus petites.
+- **Partage équitable entre les spécifications de partition.** Chaque spécification peut utiliser une part égale du temps restant au moment où elle commence. Le temps qu'une spécification n'utilise pas passe à la suivante. Une spécification qui commence obtient toujours au moins une réécriture, et une réécriture commencée va jusqu'au bout, donc une exécution peut dépasser le budget de la durée de sa réécriture la plus lente. Si le budget est déjà épuisé quand vient le tour d'une spécification, elle est ignorée.
+- **Réécritures simultanées.** Le paramètre `optimization_group_concurrency` de `ice-keeper.yaml` (défaut : `1`) fixe le nombre de groupes de partitions d'une même table réécrits en même temps ; une nouvelle réécriture commence dès qu'une autre se termine. Il est plafonné à la valeur `--concurrency` de l'exécution, car toutes les tables partagent ce même ensemble de places pour les sous-tâches ; une table qui en utilise beaucoup en laisse moins aux autres. Les réécritures simultanées valident sur la même table et reposent donc sur les nouvelles tentatives de validation d'Iceberg (`commit.retry.num-retries`). Les réécritures d'élargissement s'exécutent toujours une à la fois.
+
+Quand le budget est épuisé, le journal reçoit un avertissement indiquant, pour chaque spécification, combien de groupes de partitions ont été ignorés.
+
 ### Ignorer les partitions déjà optimisées
 
-ice-keeper suit la santé des partitions dans la table `partition_health`. Si le `max_file_sequence_number` d'une partition n'a pas changé depuis la dernière optimisation réussie (dans les 30 derniers jours), elle est ignorée pour éviter un travail redondant.
+ice-keeper suit la santé des partitions dans la table `partition_health`. Pour chaque partition d'un groupe de réécriture dont l'appel `rewrite_data_files` s'est terminé sans fichier en échec, la colonne `rewrite_outcome` enregistre :
+- `helped` : la réécriture a retiré des fichiers de données qui existaient avant l'exécution, ou a retiré des fichiers de suppression. Seuls les fichiers qui existaient avant l'exécution sont comptés, donc les fichiers ajoutés par d'autres écrivains pendant l'exécution ne masquent pas l'effet de la réécriture ;
+- `no_gain` : la réécriture s'est terminée sans retirer aucun de ces fichiers. Cela inclut une réécriture pour laquelle Iceberg n'avait rien à faire (comme un groupe ne contenant qu'un seul fichier), et une validation qu'Iceberg a abandonnée après ses nouvelles tentatives.
+
+Les autres partitions n'ont pas de résultat (`null`) : celles qui n'ont pas été réécrites, celles dont la réécriture a échoué (y compris une réécriture à progression partielle où certains groupes de fichiers ont échoué), celles qui ont seulement changé parce que d'autres écrivains y ont écrit pendant l'exécution, et celles qui sont sorties de la fenêtre d'âge pendant l'exécution.
+
+Une partition est évaluée pour l'optimisation, sauf si son dernier résultat des 30 derniers jours indique qu'il n'y a rien à gagner. Elle est évaluée quand :
+- elle n'a aucun résultat dans cette période, ou
+- elle a changé depuis cette réécriture (son `max_file_sequence_number` est différent), ou
+- (binpack seulement) cette réécriture a donné `helped` mais a laissé des fichiers qui doivent encore être réécrits, par exemple de petits fichiers ajoutés par d'autres écrivains pendant l'exécution. Les tables triées n'ont pas cette nouvelle tentative : un tri réécrit tous les fichiers, donc le refaire trierait la partition à chaque exécution.
+
+Chaque nouvelle tentative se termine par `helped` (elle a encore retiré des fichiers), par `no_gain` (ce qui arrête les tentatives), ou échoue et est refaite à l'exécution suivante, comme toute réécriture en échec. Être évaluée ne force pas une réécriture : la partition doit toujours atteindre les seuils d'optimisation.
+
+Les tables créées avant l'existence de `rewrite_outcome` reçoivent la colonne la première fois que l'optimisation écrit la santé des partitions ; la commande `diagnose` ne modifie jamais la table. Les anciennes lignes n'ont pas de résultat, donc chaque partition est évaluée une fois après la mise à jour.
 
 ### Invocation de l'action optimize
 
@@ -473,8 +493,9 @@ Après les optimisations, ice-keeper stocke un rapport avant/après de la santé
 | table_name     | Nom de la table.                                                               |
 | partition_desc | Description de la partition (ex. `event_time_day=2026-01-15`).                 |
 | partition_age  | Rang d'âge de la partition par rapport à la plus récente.                       |
-| optimized      | Si la partition a été réellement optimisée (numéro de séquence modifié).        |
+| optimized      | Si la réécriture de la partition lors de cette exécution a aidé (`rewrite_outcome` vaut `helped`). |
 | before / after | Structs contenant : `n_files`, `num_files_targetted_for_rewrite`, `n_records`, `avg_file_size`, `min_file_size`, `max_file_size`, `sum_file_size`, `corr`, `max_file_sequence_number`. |
+| rewrite_outcome | `helped` ou `no_gain` quand la réécriture de la partition lors de cette exécution s'est terminée ; `null` sinon. Voir [Ignorer les partitions déjà optimisées](#ignorer-les-partitions-déjà-optimisées). |
 
 _Tableau 3 : table partition_health_
 

@@ -471,16 +471,36 @@ The health assessment depends on the strategy:
 ### Partition grouping
 
 The `ice-keeper.optimize-partition-depth` property (default: `-1`, dynamic grouping) controls how partitions are grouped for optimization calls:
-- **Dynamic grouping** (`-1`): automatically bundles sub-partitions into groups up to `ice-keeper.optimization-grouping-size-bytes` (default: 16 GB) per `rewrite_data_files` call.
+- **Dynamic grouping** (`-1`): automatically bundles sub-partitions into groups up to `ice-keeper.optimization-grouping-size-bytes` (default: 16 GB) per `rewrite_data_files` call. Only sub-partitions of the same age, target file size and priority tier (files fixed per GiB, within a factor of 4) are bundled together.
 - **Fixed depth** (e.g., `1`, `2`): groups partitions by the first N partition levels.
 
 ### Time budget
 
 The `ice-keeper.optimization-quota-hours` property (default: 6) sets a time budget per table. If optimization runs longer than this, ice-keeper stops and continues with the next table.
 
+Within a table:
+- **Most beneficial groups first.** Partition groups are rewritten in order of files fixed per GiB rewritten. Files fixed means files outside the target size range, plus delete files and files to widen; for a sorted table whose partition needs sorting, every file in the partition. Each group is charged an extra 1 GiB for the fixed cost of a rewrite call. When the budget runs out, the work left over is the least valuable, rather than always the oldest or smallest sub-partitions.
+- **Fair share between partition specs.** Each spec may use an equal share of the time still left when it starts. Time a spec doesn't use rolls over to the next spec. A spec that starts always gets at least one rewrite, and a rewrite that has started runs to completion, so a run can overshoot the budget by its slowest rewrite. If the budget is already used up when a spec's turn comes, that spec is skipped.
+- **Concurrent rewrites.** The `optimization_group_concurrency` setting in `ice-keeper.yaml` (default: `1`) sets how many partition groups of the same table are rewritten at the same time; a new rewrite starts as soon as one finishes. It is capped at the `--concurrency` of the run, because all tables share that pool of sub-task slots; a table using many slots leaves fewer for the others. Concurrent rewrites commit to the same table, so they rely on Iceberg's commit retries (`commit.retry.num-retries`). Widening rewrites always run one at a time.
+
+When the budget runs out, the journal gets a warning listing, for each spec, how many partition groups were skipped.
+
 ### Skipping already-optimized partitions
 
-ice-keeper tracks partition health in the `partition_health` table. If a partition's `max_file_sequence_number` hasn't changed since the last successful optimization (within the last 30 days), it is skipped to avoid redundant work.
+ice-keeper tracks partition health in the `partition_health` table. For each partition in a rewrite group whose `rewrite_data_files` call completed with no failed files, the `rewrite_outcome` column records:
+- `helped`: the rewrite removed data files that existed before the run, or removed delete files. Only files that existed before the run are counted, so files other writers add during the run don't hide the rewrite's effect;
+- `no_gain`: the rewrite completed but removed none of those files. This includes a rewrite Iceberg found nothing to do for (such as a group holding a single file), and a commit Iceberg gave up on after its retries.
+
+Other partitions get no outcome (`null`): ones that weren't rewritten, ones whose rewrite failed (including a partial-progress rewrite where some file groups failed), ones that only changed because other writers wrote to them during the run, and ones that left the age window during the run.
+
+A partition is evaluated for optimization unless its last outcome in the past 30 days says there's nothing to gain. It is evaluated when:
+- it has no outcome in the window, or
+- it has changed since that rewrite (its `max_file_sequence_number` differs), or
+- (binpack only) that rewrite `helped` but still left files that need rewriting, for example small files other writers added during the run. Sorted tables don't get this retry: a sort rewrites every file, so retrying it would sort the partition again on every run.
+
+Each retry ends as `helped` (it removed files again), as `no_gain` (which stops the retries), or fails and is tried again on the next run, like any failed rewrite. Being evaluated doesn't force a rewrite: the partition must still meet the optimization thresholds.
+
+Tables created before `rewrite_outcome` existed get the column added the first time optimization writes partition health; the `diagnose` command never changes the table. Older rows have no outcome, so every partition is evaluated once after the upgrade.
 
 ### Invoking the optimize action
 
@@ -516,8 +536,9 @@ After running optimizations, ice-keeper stores a before/after report of partitio
 | table_name     | Table name.                                                                    |
 | partition_desc | Partition description (e.g., `event_time_day=2026-01-15`).                     |
 | partition_age  | Age rank of the partition relative to the most recent.                          |
-| optimized      | Whether the partition was actually optimized (sequence number changed).         |
+| optimized      | Whether this run's rewrite of the partition helped (`rewrite_outcome` is `helped`).  |
 | before / after | Structs containing: `n_files`, `num_files_targetted_for_rewrite`, `n_records`, `avg_file_size`, `min_file_size`, `max_file_size`, `sum_file_size`, `corr`, `max_file_sequence_number`. |
+| rewrite_outcome | `helped` or `no_gain` when this run's rewrite of the partition completed; `null` otherwise. See [Skipping already-optimized partitions](#skipping-already-optimized-partitions). |
 
 _Table 3: partition_health table_
 

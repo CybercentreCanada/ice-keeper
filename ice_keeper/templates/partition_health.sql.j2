@@ -28,7 +28,8 @@ create table {{ full_name }} (
             sum_file_size double,
             corr double,
             max_file_sequence_number long
-            >
+            >,
+        rewrite_outcome string
     )
     using iceberg
     partitioned by (days(start_time), catalog, schema)

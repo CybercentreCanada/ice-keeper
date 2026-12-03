@@ -194,6 +194,16 @@ def should_escape(identifier: str) -> bool:
     return bool(re.search(r"[^a-zA-Z0-9_]", identifier)) and not (identifier.startswith("`") and identifier.endswith("`"))
 
 
+def make_null_safe_match_stmt(left_alias: str, right_alias: str, columns: list[str]) -> str:
+    """SQL join condition matching rows whose ``columns`` are equal, treating NULLs as equal.
+
+    Example:
+    >>> make_null_safe_match_stmt("b", "r", ["ts_day", "id_bucket"])
+    'b.ts_day <=> r.ts_day and b.id_bucket <=> r.id_bucket'
+    """
+    return " and ".join(f"{left_alias}.{column} <=> {right_alias}.{column}" for column in columns)
+
+
 def escape_identifier(identifier: str) -> str:
     """Check if identifier contains spaces or special characters.
 

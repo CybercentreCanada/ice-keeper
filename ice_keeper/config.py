@@ -47,6 +47,11 @@ class Config(BaseModel):
     notification_email_cc: str = ""
     # Location of the logging configuration file, which will be used to configure logging for ice-keeper.
     logging_config_file: str | None = None
+    # Number of partition-group rewrites of the same table to run at the same time during optimization.
+    # 1 keeps rewrites sequential. Higher values finish more groups within a table's optimization quota,
+    # but concurrent commits on the same table rely on Iceberg's commit retries. Capped at the run's --concurrency,
+    # since all tables share that sub-task pool. Widening rewrites always run one at a time.
+    optimization_group_concurrency: int = Field(default=1, ge=1)
 
     # Template fields
     # Defaulting to an environment variable check directly in the Field

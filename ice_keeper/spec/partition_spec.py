@@ -177,6 +177,19 @@ class PartitionSpecification:
             return ""
         return ",".join([f"{partition.partition_field_alias} desc" for partition in self.partition_list])
 
+    def grouping_columns(self) -> list[str]:
+        """The columns that identify one partition in the data files summary.
+
+        Returns:
+            list[str]: `spec_id`, `partition_time` for time-partitioned specs, then every partition alias.
+        """
+        columns = ["spec_id"]
+        if self.is_time_partitioned():
+            columns.append("partition_time")
+        if self.is_partitioned:
+            columns.extend([partition.partition_field_alias for partition in self.partition_list])
+        return columns
+
     def make_grouping_stmt(self) -> str:
         """Generate an SQL statement for grouping partitions.
 
@@ -186,12 +199,7 @@ class PartitionSpecification:
             str: A SQL 'GROUP BY' expression that includes the `spec_id` and
                  all partition identifiers.
         """
-        grouping_stmts = ["spec_id"]
-        if self.is_time_partitioned():
-            grouping_stmts.append("partition_time")
-        if self.is_partitioned:
-            grouping_stmts.extend([partition.partition_field_alias for partition in self.partition_list])
-        return ", ".join(grouping_stmts)
+        return ", ".join(self.grouping_columns())
 
     def is_time_partitioned(self) -> bool:
         """Check if the partition specification includes any temporal partitions."""
