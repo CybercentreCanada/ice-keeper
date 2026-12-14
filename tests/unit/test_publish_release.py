@@ -3,6 +3,7 @@
 import io
 import tempfile
 import unittest
+from email.message import Message
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError
@@ -41,13 +42,13 @@ class PublishReleaseTests(unittest.TestCase):
         assert "upload" in process.run.call_args.args[0]
 
     def test_missing_project_uploads(self) -> None:
-        process = self.run_publisher(HTTPError("https://example.com", 404, "missing", None, None))
+        process = self.run_publisher(HTTPError("https://example.com", 404, "missing", Message(), None))
         process.run.assert_called_once()
 
     def test_feed_errors_stop_upload(self) -> None:
         with patch.object(publish_release.subprocess, "run") as upload:
             with self.assertRaises(HTTPError):  # noqa: PT027
-                self.run_publisher(HTTPError("https://example.com", 403, "forbidden", None, None))
+                self.run_publisher(HTTPError("https://example.com", 403, "forbidden", Message(), None))
             upload.assert_not_called()
 
 
