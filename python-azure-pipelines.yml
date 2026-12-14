@@ -2,19 +2,16 @@ trigger:
   batch: true
   branches:
     include:
-      - main
+      - main-spark-4.x
 
-
-pr:
-  branches:
+  tags:
     include:
-      - main
+      - "spark-4.x-v*"
+
+# Releases must come from branch pushes or tags, never pull request merges.
+pr: none
 
 parameters:
-  - name: force_publish
-    displayName: Publish ice-keeper package from any successfull branch build.
-    type: boolean
-    default: false
   - name: skipTests
     displayName: Skip tests
     type: boolean
@@ -26,13 +23,38 @@ variables:
   buildId: "$(Build.BuildId)"
   branch: "$(Build.SourceBranchName)"
   src: "$(Build.sourcesDirectory)"
-  isMain: $[eq(variables['Build.SourceBranch'], 'refs/heads/main')]
+  releaseBranch: main-spark-4.x
 
 pool: 'cybertron-build-pool'
 
 
 stages:
+  - stage: VerifySource
+    displayName: Verify release source
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'), or(eq(variables['Build.SourceBranch'], 'refs/heads/main-spark-4.x'), startsWith(variables['Build.SourceBranch'], 'refs/tags/spark-4.x-v')))
+    jobs:
+      - job: VerifySourceBranch
+        steps:
+          - checkout: self
+            fetchDepth: 0
+            fetchTags: true
+            persistCredentials: true
+          - bash: |
+              set -euo pipefail
+              git fetch origin "refs/heads/$(releaseBranch):refs/remotes/origin/$(releaseBranch)"
+              git merge-base --is-ancestor "$(Build.SourceVersion)" "refs/remotes/origin/$(releaseBranch)" || {
+                echo "The build commit must belong to $(releaseBranch)."
+                exit 1
+              }
+              if [[ "$SOURCE_BRANCH" == refs/tags/* ]]; then
+                git rev-parse "$SOURCE_BRANCH^{commit}" | grep -Fx "$(Build.SourceVersion)"
+              fi
+            displayName: Verify commit belongs to release branch
+            env:
+              SOURCE_BRANCH: $(Build.SourceBranch)
   - stage: Check
+    dependsOn: VerifySource
+    condition: eq(dependencies.VerifySource.result, 'Succeeded')
     jobs:
       - job: CheckCode
         displayName: Run Ruff and Mypy Linting
@@ -50,9 +72,10 @@ stages:
             displayName: make lint
 
   - stage: Test
+    dependsOn: Check
+    condition: and(succeeded(), eq('${{ parameters.skipTests }}', false))
     jobs:
       - job: RunPytest
-        condition: eq('${{ parameters.skipTests }}', false)
         displayName: Run Pytest Suite
         steps:
           - script: |
@@ -74,6 +97,8 @@ stages:
             workingDirectory: $(src)
             displayName: make all-test
   - stage: Build
+    dependsOn: [VerifySource, Check, Test]
+    condition: and(eq(dependencies.VerifySource.result, 'Succeeded'), eq(dependencies.Check.result, 'Succeeded'), in(dependencies.Test.result, 'Succeeded', 'Skipped'))
     jobs:
       - job: BuildPythonArtifact
         displayName: Build Python Artifacts
@@ -87,9 +112,14 @@ stages:
               make install
             workingDirectory: $(src)
           - script: |
+              set -euo pipefail
               SHORT_VERSION=$(uv version --short) || { echo "Failed to get short version!"; exit 1; }
 
-              NEW_VERSION="$SHORT_VERSION.$(buildId)"
+              if [[ "$SOURCE_BRANCH" == refs/tags/spark-4.x-v* ]]; then
+                NEW_VERSION="${SOURCE_BRANCH#refs/tags/spark-4.x-v}"
+              else
+                NEW_VERSION="$SHORT_VERSION.dev$(buildId)"
+              fi
 
               uv version "$NEW_VERSION" || { echo "Failed to set version number!"; exit 1; }
 
@@ -97,6 +127,8 @@ stages:
             workingDirectory: $(src)
             displayName: "Set Version and Build"
             name: SetVersionAndBuild
+            env:
+              SOURCE_BRANCH: $(Build.SourceBranch)
           - task: CopyFiles@2
             inputs:
               targetFolder: $(Build.ArtifactStagingDirectory)
@@ -105,16 +137,16 @@ stages:
           - task: PublishBuildArtifacts@1
             inputs:
               pathtoPublish: "$(Build.ArtifactStagingDirectory)"
-              artifactName: "ice_keeper"
+              artifactName: "ice_keeper_spark_4.x"
               publishLocation: "Container"
             displayName: Publish build artifacts
 
   - stage: Publish
+    dependsOn: Build
+    condition: and(succeeded(), startsWith(variables['Build.SourceBranch'], 'refs/tags/spark-4.x-v'))
     jobs:
       - job: PublishArtifactToFeed
-        # Publish artifact on successfull builds on main branch
-        # OR successfull builds with force_publish
-        condition: and(succeeded(), or(eq(variables.isMain, true), eq('${{ parameters.force_publish }}', true)))
+        condition: and(succeeded(), startsWith(variables['Build.SourceBranch'], 'refs/tags/spark-4.x-v'))
         displayName: Publish Python Artifacts
         steps:
           - task: DownloadBuildArtifacts@0
@@ -122,10 +154,13 @@ stages:
               buildEnvironment: "current"
               downloadType: "specific"
               downloadPath: "$(Pipeline.Workspace)"
+              artifactName: "ice_keeper_spark_4.x"
             displayName: "Download build artifact."
           - script: |
-              virtualenv -p python$(pythonVersion) env
+              set -euo pipefail
+              python$(pythonVersion) -m venv env
               . env/bin/activate
               pip install twine
-              python -m twine upload -r pypi-ap --config-file /azp/pypirc/pypirc $(Pipeline.Workspace)/ice_keeper/*
+              python scripts/publish_release.py "$(Pipeline.Workspace)/ice_keeper_spark_4.x" --config-file /azp/pypirc/pypirc --repository pypi-ap
+
             displayName: "Publish artifact to feed."
