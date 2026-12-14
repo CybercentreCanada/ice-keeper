@@ -28,7 +28,7 @@ class ReleaseTests(unittest.TestCase):
         self.git("add", "pyproject.toml")
         self.git("commit", "-m", "Initial")
         self.git("remote", "add", "origin", str(self.remote))
-        self.git("tag", "spark-3.x-v0.0.3")
+        self.git("tag", "spark-3.x/v0.0.3")
         self.git("push", "origin", "main-spark-4.x", "--tags")
 
     def git(self, *args: str) -> str:
@@ -52,11 +52,11 @@ class ReleaseTests(unittest.TestCase):
         result = self.release("patch")
         assert result.returncode == 0, result.stderr
         assert 'version = "0.0.3"' in self.project.read_text()
-        assert self.git("cat-file", "-t", "spark-4.x-v0.0.3") == "tag"
-        assert self.git("rev-parse", "HEAD") == self.git("rev-parse", "spark-4.x-v0.0.3^{commit}")
+        assert self.git("cat-file", "-t", "spark-4.x/v0.0.3") == "tag"
+        assert self.git("rev-parse", "HEAD") == self.git("rev-parse", "spark-4.x/v0.0.3^{commit}")
         refs = self.git("ls-remote", "origin")
-        assert "refs/tags/spark-4.x-v0.0.3" in refs
-        assert "refs/tags/spark-3.x-v0.0.3" in refs
+        assert "refs/tags/spark-4.x/v0.0.3" in refs
+        assert "refs/tags/spark-3.x/v0.0.3" in refs
         assert self.git("status", "--porcelain") == ""
         assert self.git("rev-parse", "HEAD") == self.git("ls-remote", "origin", "refs/heads/main-spark-4.x").split()[0]
 
@@ -64,15 +64,15 @@ class ReleaseTests(unittest.TestCase):
         before = self.git("rev-parse", "HEAD")
         result = self.release("minor", "--dry-run")
         assert result.returncode == 0, result.stderr
-        assert "spark-4.x-v0.1.0" in result.stdout
+        assert "spark-4.x/v0.1.0" in result.stdout
         assert self.git("rev-parse", "HEAD") == before
         assert self.git("status", "--porcelain") == ""
-        assert self.git("tag", "--list", "spark-4.x-*") == ""
+        assert self.git("tag", "--list", "spark-4.x/*") == ""
 
     def test_remote_duplicate_rejected_before_commit(self) -> None:
-        self.git("tag", "spark-4.x-v0.0.3")
-        self.git("push", "origin", "refs/tags/spark-4.x-v0.0.3")
-        self.git("tag", "-d", "spark-4.x-v0.0.3")
+        self.git("tag", "spark-4.x/v0.0.3")
+        self.git("push", "origin", "refs/tags/spark-4.x/v0.0.3")
+        self.git("tag", "-d", "spark-4.x/v0.0.3")
         before = self.git("rev-parse", "HEAD")
         assert self.release("patch").returncode != 0
         assert self.git("rev-parse", "HEAD") == before
@@ -93,8 +93,8 @@ class ReleaseTests(unittest.TestCase):
         result = self.release("patch")
         assert result.returncode != 0
         assert self.git("ls-remote", "origin", "refs/heads/main-spark-4.x") == original
-        assert self.git("ls-remote", "origin", "refs/tags/spark-4.x-v0.0.3") == ""
-        assert self.git("cat-file", "-t", "spark-4.x-v0.0.3") == "tag"
+        assert self.git("ls-remote", "origin", "refs/tags/spark-4.x/v0.0.3") == ""
+        assert self.git("cat-file", "-t", "spark-4.x/v0.0.3") == "tag"
         assert 'version = "0.0.3"' in self.project.read_text()
 
     def test_remote_ahead_rejected_before_version_change(self) -> None:

@@ -6,7 +6,7 @@ trigger:
 
   tags:
     include:
-      - "spark-4.x-v*"
+      - "spark-4.x/v*"
 
 # Releases must come from branch pushes or tags, never pull request merges.
 pr: none
@@ -31,7 +31,7 @@ pool: 'cybertron-build-pool'
 stages:
   - stage: VerifySource
     displayName: Verify release source
-    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'), or(eq(variables['Build.SourceBranch'], 'refs/heads/main-spark-4.x'), startsWith(variables['Build.SourceBranch'], 'refs/tags/spark-4.x-v')))
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'), or(eq(variables['Build.SourceBranch'], 'refs/heads/main-spark-4.x'), startsWith(variables['Build.SourceBranch'], 'refs/tags/spark-4.x/v')))
     jobs:
       - job: VerifySourceBranch
         steps:
@@ -115,8 +115,8 @@ stages:
               set -euo pipefail
               SHORT_VERSION=$(uv version --short) || { echo "Failed to get short version!"; exit 1; }
 
-              if [[ "$SOURCE_BRANCH" == refs/tags/spark-4.x-v* ]]; then
-                NEW_VERSION="${SOURCE_BRANCH#refs/tags/spark-4.x-v}"
+              if [[ "$SOURCE_BRANCH" == refs/tags/spark-4.x/v* ]]; then
+                NEW_VERSION="${SOURCE_BRANCH#refs/tags/spark-4.x/v}"
               else
                 NEW_VERSION="$SHORT_VERSION.dev$(buildId)"
               fi
@@ -143,10 +143,10 @@ stages:
 
   - stage: Publish
     dependsOn: Build
-    condition: and(succeeded(), startsWith(variables['Build.SourceBranch'], 'refs/tags/spark-4.x-v'))
+    condition: and(succeeded(), startsWith(variables['Build.SourceBranch'], 'refs/tags/spark-4.x/v'))
     jobs:
       - job: PublishArtifactToFeed
-        condition: and(succeeded(), startsWith(variables['Build.SourceBranch'], 'refs/tags/spark-4.x-v'))
+        condition: and(succeeded(), startsWith(variables['Build.SourceBranch'], 'refs/tags/spark-4.x/v'))
         displayName: Publish Python Artifacts
         steps:
           - task: DownloadBuildArtifacts@0

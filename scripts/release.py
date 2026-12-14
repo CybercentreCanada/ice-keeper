@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 BRANCH = "main-spark-4.x"
-TAG_PREFIX = "spark-4.x-v"
+TAG_PREFIX = "spark-4.x/v"
 
 
 def git(*args: str) -> str:

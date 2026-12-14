@@ -6,8 +6,8 @@ Install `ice-keeper-spark-4.x[spark]` to include PySpark, or
 `ice_keeper` and the command remains `ice-keeper`. Spark 3 releases use a separate
 `ice-keeper-spark-3.x` distribution; install only the distribution matching your runtime.
 
-Azure builds `main-spark-4.x` branch pushes and `spark-4.x-v*` tags. Only tags whose commits belong to the
-release branch can publish to the feed. For example, `spark-4.x-v0.0.3` publishes version
+Azure builds `main-spark-4.x` branch pushes and `spark-4.x/v*` tags. Only tags whose commits belong to the
+release branch can publish to the feed. For example, `spark-4.x/v0.0.3` publishes version
 `0.0.3`; untagged builds produce development artifacts without publishing to the feed.
 The publisher checks the feed's simple index and skips the whole release if its
 version already exists. Index errors other than a missing project stop publishing.
@@ -24,11 +24,11 @@ python scripts/release.py major  # 0.0.2 -> 1.0.0
 ```
 
 The script updates `pyproject.toml`, commits the version, creates an annotated tag
-such as `spark-4.x-v0.0.3`, and atomically pushes the branch and that tag to `origin`.
+such as `spark-4.x/v0.0.3`, and atomically pushes the branch and that tag to `origin`.
 Use `--remote NAME` to select another remote, or `--dry-run` to validate and preview
 without changing files, creating commits/tags, or pushing (remote refs are fetched).
 It rejects dirty checkouts, branches behind or diverged from the remote, and reused
-or older Spark 4 versions. Spark 3 can use `spark-3.x-vVERSION` tags independently.
+or older Spark 4 versions. Spark 3 can use `spark-3.x/vVERSION` tags independently.
 If pushing fails, the local release commit and tag remain available: resolve the
 push error and retry the printed atomic push command instead of bumping again.
 
