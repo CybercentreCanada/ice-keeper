@@ -1,20 +1,16 @@
+# Branch pushes run checks; version tags publish releases after ancestry validation.
 trigger:
   batch: true
   branches:
     include:
-      - main
-
-
-pr:
-  branches:
+      - main-spark-3.x
+  tags:
     include:
-      - main
+      - spark-3.x/v*
+
+pr: none
 
 parameters:
-  - name: force_publish
-    displayName: Publish ice-keeper package from any successfull branch build.
-    type: boolean
-    default: false
   - name: skipTests
     displayName: Skip tests
     type: boolean
@@ -23,15 +19,37 @@ parameters:
 
 variables:
   pythonVersion: "3.10" # JupyterHub requires 3.10
-  buildId: "$(Build.BuildId)"
-  branch: "$(Build.SourceBranchName)"
   src: "$(Build.sourcesDirectory)"
-  isMain: $[eq(variables['Build.SourceBranch'], 'refs/heads/main')]
+
 
 pool: 'cybertron-build-pool'
 
 
 stages:
+  - stage: ValidateSource
+    jobs:
+      - job: ValidateSource
+        steps:
+          - checkout: self
+            fetchDepth: 0
+            fetchTags: true
+            persistCredentials: true
+          - bash: |
+              set -euo pipefail
+              case "$SOURCE_REF" in
+                refs/heads/main-spark-3.x) ;;
+                refs/tags/spark-3.x/v*)
+                  git fetch origin main-spark-3.x
+                  git merge-base --is-ancestor HEAD FETCH_HEAD || {
+                    echo "Release commit must belong to main-spark-3.x."
+                    exit 1
+                  }
+                  ;;
+                *) echo "Only main-spark-3.x pushes and release tags are allowed."; exit 1 ;;
+              esac
+            displayName: Validate branch or release tag ancestry
+            env:
+              SOURCE_REF: $(Build.SourceBranch)
   - stage: Check
     jobs:
       - job: CheckCode
@@ -52,7 +70,6 @@ stages:
   - stage: Test
     jobs:
       - job: RunPytest
-        condition: eq('${{ parameters.skipTests }}', false)
         displayName: Run Pytest Suite
         steps:
           - script: |
@@ -73,6 +90,7 @@ stages:
               make all-test
             workingDirectory: $(src)
             displayName: make all-test
+            condition: and(succeeded(), eq('${{ parameters.skipTests }}', false))
   - stage: Build
     jobs:
       - job: BuildPythonArtifact
@@ -87,15 +105,19 @@ stages:
               make install
             workingDirectory: $(src)
           - script: |
-              SHORT_VERSION=$(uv version --short) || { echo "Failed to get short version!"; exit 1; }
-
-              NEW_VERSION="$SHORT_VERSION.$(buildId)"
-
-              uv version "$NEW_VERSION" || { echo "Failed to set version number!"; exit 1; }
-
-              uv build || { echo "Failed to build!"; exit 1; }
+              set -euo pipefail
+              if [[ "$SOURCE_REF" == refs/tags/* ]]; then
+                RELEASE_VERSION="${SOURCE_REF#refs/tags/spark-3.x/v}"
+                [[ "$RELEASE_VERSION" == "$(uv version --short)" ]] || {
+                  echo "Release tag must match the committed project version."
+                  exit 1
+                }
+              fi
+              uv build
             workingDirectory: $(src)
             displayName: "Set Version and Build"
+            env:
+              SOURCE_REF: $(Build.SourceBranch)
             name: SetVersionAndBuild
           - task: CopyFiles@2
             inputs:
@@ -105,27 +127,30 @@ stages:
           - task: PublishBuildArtifacts@1
             inputs:
               pathtoPublish: "$(Build.ArtifactStagingDirectory)"
-              artifactName: "ice_keeper"
+              artifactName: "ice_keeper_spark_3.x"
               publishLocation: "Container"
             displayName: Publish build artifacts
 
   - stage: Publish
     jobs:
       - job: PublishArtifactToFeed
-        # Publish artifact on successfull builds on main branch
-        # OR successfull builds with force_publish
-        condition: and(succeeded(), or(eq(variables.isMain, true), eq('${{ parameters.force_publish }}', true)))
+        condition: and(succeeded(), startsWith(variables['Build.SourceBranch'], 'refs/tags/spark-3.x/v'), ne(variables['Build.Reason'], 'PullRequest'))
         displayName: Publish Python Artifacts
         steps:
           - task: DownloadBuildArtifacts@0
             inputs:
               buildEnvironment: "current"
               downloadType: "specific"
+              artifactName: "ice_keeper_spark_3.x"
               downloadPath: "$(Pipeline.Workspace)"
             displayName: "Download build artifact."
           - script: |
-              virtualenv -p python$(pythonVersion) env
+              set -euo pipefail
+              python$(pythonVersion) -m venv env
               . env/bin/activate
-              pip install twine
-              python -m twine upload -r pypi-ap --config-file /azp/pypirc/pypirc $(Pipeline.Workspace)/ice_keeper/*
+              pip install twine packaging
+              python scripts/publish_release.py \
+                --dist "$(Pipeline.Workspace)/ice_keeper_spark_3.x" \
+                --config-file /azp/pypirc/pypirc --repository pypi-ap \
+                --index-url https://bagofholding-u.cse-cst.gc.ca/repository/pypi-cccs/simple
             displayName: "Publish artifact to feed."

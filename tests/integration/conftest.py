@@ -1,6 +1,7 @@
 import os
 import re
 import shutil
+import sys
 import time
 from collections.abc import Generator
 from datetime import datetime, timezone
@@ -128,6 +129,7 @@ def fixture_for_every_test_function(reset_config: Any) -> Generator[TaskExecutor
 def spark_fixture(tmp_path_factory: pytest.TempPathFactory) -> None:
     # 1. Set the TZ environment variable to UTC
     os.environ["TZ"] = "UTC"
+    os.environ["PYSPARK_PYTHON"] = sys.executable
 
     # 2. Call tzset to apply the change (only works on Unix/Ubuntu)
     time.tzset()
@@ -140,7 +142,7 @@ def spark_fixture(tmp_path_factory: pytest.TempPathFactory) -> None:
         # Make spark is running in UTC timezone.
         .config("spark.sql.session.timeZone", "UTC")
         # Use a local catalog to speed up integration testing.
-        .config("spark.driver.extraClassPath", "./jars/iceberg-spark-runtime-4.1_2.13-1.12.0.jar")
+        .config("spark.driver.extraClassPath", "./jars/iceberg-spark-runtime-3.5_2.12-1.12.0.jar")
         .config("spark.sql.extensions", "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions")
         .config("spark.sql.catalog.local", "org.apache.iceberg.spark.SparkCatalog")
         .config("spark.sql.catalog.local.type", "hadoop")
