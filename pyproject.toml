@@ -1,6 +1,6 @@
 [project]
 name = "ice-keeper-spark-4.x"
-version = "0.0.4"
+version = "0.0.5"
 description = ""
 authors = [{ name = "cccs-jc", email = "jean-claude.cote@cyber.gc.ca" }]
 readme = "README.md"
