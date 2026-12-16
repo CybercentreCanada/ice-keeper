@@ -33,13 +33,20 @@ Spark 3.5.6. Install `ice-keeper-spark-3.x[spark]` to include PySpark, or omit
 that extra when Spark is provided by the runtime. The Python import remains
 `ice_keeper` and the command remains `ice-keeper`.
 
+The Azure build artifact is named `ice-keeper-spark-3.x`, matching the Python
+package metadata. Python indexes and lockfiles normalize this name to
+`ice-keeper-spark-3-x`; wheel filenames use `ice_keeper_spark_3_x`. These are
+equivalent names for the same package, so installing `ice-keeper-spark-3.x`
+continues to work.
+
 Azure runs checks and builds on pushes to `main-spark-3.x`. To release, push a
 version tag such as `spark-3.x/v0.0.3` on a commit already pushed to that branch. Tags
 from other branches fail ancestry validation before checks or builds run.
 The tag supplies the Python package version; branch builds are not published
 to the feed. Pull requests do not trigger this pipeline.
 
-Publication checks the configured package index first and skips the entire
+Publication requires `Name: ice-keeper-spark-3.x` in the wheel and source
+archive metadata, then checks the configured package index and skips the entire
 release if that project/version already exists. Index access errors stop
 publication. The index must expose the same feed used by the `pypi-ap` upload
 configuration. Configure the feed to reject redeployment of existing files

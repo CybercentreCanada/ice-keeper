@@ -1,7 +1,10 @@
+import io
+import tarfile
 from email.message import Message
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError
+from zipfile import ZipFile
 
 import pytest
 
@@ -26,11 +29,26 @@ def test_index_failure_stops_upload(tmp_path: Path) -> None:
         run_release(tmp_path, HTTPError("https://example.org", 403, "forbidden", Message(), None), expected_upload=False)
 
 
-def run_release(tmp_path: Path, response: bytes | HTTPError, *, expected_upload: bool) -> None:
+def run_release(
+    tmp_path: Path,
+    response: bytes | HTTPError,
+    *,
+    expected_upload: bool,
+    metadata_name: str = "ice-keeper-spark-3.x",
+    source_name: str | None = None,
+) -> None:
     dist = tmp_path / "dist"
     dist.mkdir()
-    (dist / "ice_keeper_spark_3_x-0.0.3-py3-none-any.whl").touch()
-    (dist / "ice_keeper_spark_3_x-0.0.3.tar.gz").touch()
+    metadata = f"Metadata-Version: 2.4\nName: {metadata_name}\nVersion: 0.0.3\n".encode()
+    with ZipFile(dist / "ice_keeper_spark_3_x-0.0.3-py3-none-any.whl", "w") as archive:
+        archive.writestr("ice_keeper_spark_3_x-0.0.3.dist-info/METADATA", metadata)
+    with tarfile.open(dist / "ice_keeper_spark_3_x-0.0.3.tar.gz", "w:gz") as source:
+        entry = tarfile.TarInfo("ice_keeper_spark_3_x-0.0.3/PKG-INFO")
+        source_metadata = (
+            metadata if source_name is None else f"Metadata-Version: 2.4\nName: {source_name}\nVersion: 0.0.3\n".encode()
+        )
+        entry.size = len(source_metadata)
+        source.addfile(entry, io.BytesIO(source_metadata))
     config = tmp_path / "pypirc"
     config.write_text("[test]\nusername = user\npassword = test\n")
     argv = [
@@ -60,3 +78,14 @@ def run_release(tmp_path: Path, response: bytes | HTTPError, *, expected_upload:
         if expected_upload:
             assert "--non-interactive" in upload.call_args.args[0]
             assert "--skip-existing" not in upload.call_args.args[0]
+
+
+@pytest.mark.parametrize("name", ["ice-keeper-spark-3-x", "ice_keeper_spark_3_x", "ice-keeper"])
+def test_inexact_metadata_name_stops_publication(tmp_path: Path, name: str) -> None:
+    with pytest.raises(RuntimeError, match=r"metadata Name must be exactly ice-keeper-spark-3\.x"):
+        run_release(tmp_path, b"", expected_upload=False, metadata_name=name)
+
+
+def test_inexact_source_metadata_name_stops_publication(tmp_path: Path) -> None:
+    with pytest.raises(RuntimeError, match=r"metadata Name must be exactly ice-keeper-spark-3\.x"):
+        run_release(tmp_path, b"", expected_upload=False, source_name="ice-keeper-spark-3-x")

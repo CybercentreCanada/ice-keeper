@@ -127,7 +127,7 @@ stages:
           - task: PublishBuildArtifacts@1
             inputs:
               pathtoPublish: "$(Build.ArtifactStagingDirectory)"
-              artifactName: "ice_keeper_spark_3.x"
+              artifactName: "ice-keeper-spark-3.x"
               publishLocation: "Container"
             displayName: Publish build artifacts
 
@@ -141,7 +141,7 @@ stages:
             inputs:
               buildEnvironment: "current"
               downloadType: "specific"
-              artifactName: "ice_keeper_spark_3.x"
+              artifactName: "ice-keeper-spark-3.x"
               downloadPath: "$(Pipeline.Workspace)"
             displayName: "Download build artifact."
           - script: |
@@ -150,7 +150,7 @@ stages:
               . env/bin/activate
               pip install twine packaging
               python scripts/publish_release.py \
-                --dist "$(Pipeline.Workspace)/ice_keeper_spark_3.x" \
+                --dist "$(Pipeline.Workspace)/ice-keeper-spark-3.x" \
                 --config-file /azp/pypirc/pypirc --repository pypi-ap \
                 --index-url https://bagofholding-u.cse-cst.gc.ca/repository/pypi-cccs/simple
             displayName: "Publish artifact to feed."
