@@ -15,6 +15,8 @@ from urllib.request import Request, urlopen
 from packaging.utils import canonicalize_name, parse_sdist_filename, parse_wheel_filename
 from packaging.version import Version
 
+PROJECT_NAME = "ice-keeper-spark-4.x"
+
 
 class DistributionLinks(HTMLParser):
     """Collect distribution filenames from a PyPI simple index."""
@@ -53,7 +55,7 @@ def main() -> None:
     if len(releases) != 1:
         parser.error("Expected distributions for exactly one project version")
     name, version = releases.pop()
-    if name != "ice-keeper-spark-4-x":
+    if name != canonicalize_name(PROJECT_NAME):
         parser.error("Expected the Spark 4 distribution")
 
     config = configparser.ConfigParser(interpolation=None)
@@ -74,7 +76,7 @@ def main() -> None:
             links.feed(response.read().decode("utf-8"))
         for filename in links.filenames:
             if filename.endswith((".whl", ".tar.gz", ".zip")) and distribution(filename) == (name, version):
-                print(f"Skipping {name} {version}: this version already exists in the feed.")  # noqa: T201
+                print(f"Skipping {PROJECT_NAME} {version}: this version already exists in the feed.")  # noqa: T201
                 return
     except HTTPError as error:
         if error.code != HTTPStatus.NOT_FOUND:

@@ -3,7 +3,9 @@
 This branch targets Apache Spark 4.1.4 (Python 3.10+ and Java 17+).
 Install `ice-keeper-spark-4.x[spark]` to include PySpark, or
 `ice-keeper-spark-4.x` when Spark is supplied by the runtime. The import remains
-`ice_keeper` and the command remains `ice-keeper`. Spark 3 releases use a separate
+`ice_keeper` and the command remains `ice-keeper`. Python package indexes normalize
+the name to `ice-keeper-spark-4-x`, and wheel filenames use `ice_keeper_spark_4_x`;
+the declared project name and Azure artifact label are `ice-keeper-spark-4.x`. Spark 3 releases use a separate
 `ice-keeper-spark-3.x` distribution; install only the distribution matching your runtime.
 
 Azure builds `main-spark-4.x` branch pushes and `spark-4.x/v*` tags. Only tags whose commits belong to the
